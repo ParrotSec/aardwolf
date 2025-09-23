@@ -1,20 +1,19 @@
-![Supported Python versions](https://img.shields.io/badge/python-3.7+-blue.svg) [![Twitter](https://img.shields.io/twitter/follow/skelsec?label=skelsec&style=social)](https://twitter.com/intent/follow?screen_name=skelsec)
+![Supported Python versions](https://img.shields.io/badge/python-3.8+-blue.svg) [![Twitter](https://img.shields.io/twitter/follow/skelsec?label=skelsec&style=social)](https://twitter.com/intent/follow?screen_name=skelsec)
 
-:triangular_flag_on_post: This is the public repository of aardwolf, for latest version and updates please consider supporting us through https://porchetta.industries/
+## :triangular_flag_on_post: Sponsors
+
+If you like this project, consider purchasing licenses of [OctoPwn](https://octopwn.com/), our full pentesting suite that runs in your browser!  
+For notifications on new builds/releases and other info, hop on to our [Discord](https://discord.gg/PM8utcNxMS)
 
 # AARDWOLF - Asynchronous RDP/VNC client in Python (headless)
 This project is aimed to play around the RDP and VNC protocols.  
 Project contains no GUI, for a GUI client please check out [`aardwolfgui`](https://github.com/skelsec/aardwolfgui)
 
-## :triangular_flag_on_post: Sponsors
 
-If you want to sponsors this project and have the latest updates on this project, latest issues fixed, latest features, please support us on https://porchetta.industries/
+## :triangular_flag_on_post: Runs in the browser
 
-## Official Discord Channel
-
-Come hang out on Discord!
-
-[![Porchetta Industries](https://discordapp.com/api/guilds/736724457258745996/widget.png?style=banner3)](https://discord.gg/ycGXUxy)
+This project, alongside with many other pentester tools runs in the browser with the power of OctoPwn!  
+Check out the community version at [OctoPwn - Live](https://live.octopwn.com/)
 
 # Important
 This is a headless client, for GUI functionality use the `aardwolfgui` package.
@@ -28,9 +27,7 @@ This is a headless client, for GUI functionality use the `aardwolfgui` package.
  - Support for Duckyscript files to emulate keystrokes 
 
 # Example scripts
- - `aardpscreenshot` RDP ?screenshotter? scans the given target/s or network ranges for open RDP clients, tries to log in either with or without credentials and takes a screemshot  
- - `aardpcapscan` RDP login capability scanner identifies the supported login protocols on a target or network ranges.  
-  - `aardploginscan` RDP login scanner.  
+ - `ardpscan` Multi-purpose scanner for RDP and VNC protocols. (screenshot/capabilities/login scanner)
 
 # URL format
 As usual the scripts take the target/scredentials in URL format. Below some examples
@@ -47,7 +44,7 @@ As usual the scripts take the target/scredentials in URL format. Below some exam
  - `vnc+plain://Passw0rd!1@10.10.10.103`  
  VNC client with VNC authentication using password connecting to RDP server `10.10.10.103`
  - `vnc+plain://:admin:aaa@10.10.10.103`  
- VNC client with VNC authentication using password `admin:aa` connecting to RDP server `10.10.10.103`. Note that if the password contains `:` char you will have to prepend the password with `:`
+ VNC client with VNC authentication using password `admin:aaa` connecting to RDP server `10.10.10.103`. Note that if the password contains `:` char you will have to prepend the password with `:`
 
 # Kudos
  - Sylvain Peyrefitte ([@citronneur](https://twitter.com/citronneur)) [`rdpy`](https://github.com/citronneur/rdpy). The decompression code and the QT image magic was really valuable.
