@@ -1,0 +1,18 @@
+From: Sophie Brun <sophie@offensive-security.com>
+Date: Tue, 29 Oct 2024 15:52:36 +0100
+Subject: Fix argo
+
+---
+ aardwolf/utils/rlers/Cargo.toml | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/aardwolf/utils/rlers/Cargo.toml b/aardwolf/utils/rlers/Cargo.toml
+index abc609a..472a42d 100644
+--- a/aardwolf/utils/rlers/Cargo.toml
++++ b/aardwolf/utils/rlers/Cargo.toml
+@@ -20,4 +20,4 @@ path = "src/rle.rs"
+ byteorder = "^1.3"
+ num_enum = "0.5"
+ lazy_static = "1.4"
+-pyo3 = { version = "0.22.2", features = ["extension-module"] }
++pyo3 = { version = "0.16.5", features = ["extension-module"] }

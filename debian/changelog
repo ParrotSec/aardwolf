@@ -1,3 +1,9 @@
+aardwolf (0.2.13-0parrot1) UNRELEASED; urgency=medium
+
+  * New upstream release.
+
+ -- Lorenzo "Palinuro" Faletra <palinuro@parrotsec.org>  Tue, 23 Sep 2025 15:03:34 +0200
+
 aardwolf (0.2.2-0parrot1) lory; urgency=medium
 
   * Import kali package.

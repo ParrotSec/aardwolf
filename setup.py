@@ -1,4 +1,4 @@
-from setuptools import setup, find_packages
+from setuptools import find_namespace_packages, setup, find_packages
 from setuptools_rust import Binding, RustExtension
 import re
 
@@ -10,7 +10,7 @@ if mo:
 	verstr = mo.group(1)
 else:
 	raise RuntimeError("Unable to find version string in %s." % (VERSIONFILE,))
-print(find_packages())
+
 setup(
 	# Application name:
 	name="aardwolf",
@@ -23,7 +23,7 @@ setup(
 	author_email="info@skelsecprojects.com",
 
 	# Packages
-	packages=find_packages(),
+	packages=find_packages(), #(include=['aardwolf', 'aardwolf.utils.rlers.src']), #where='.', include=['aardwolf.utils.rlers.src*']
 
 	# Include additional files into the package
 	include_package_data=True,
@@ -38,23 +38,22 @@ setup(
 	description="Asynchronous RDP protocol implementation",
 
 	# long_description=open("README.txt").read(),
-	python_requires='>=3.7',
+	python_requires='>=3.9',
 	
 	rust_extensions=[RustExtension("librlers", path= "aardwolf/utils/rlers/Cargo.toml", binding=Binding.PyO3)],
 
 
 	install_requires=[
-		'unicrypto>=0.0.9',
-		'asyauth>=0.0.5',
-		'asysocks>=0.2.2',
-		'minikerberos>=0.3.3',
+		'unicrypto>=0.0.11',
+		'asyauth>=0.0.16',
+		'asysocks>=0.2.9',
 		'tqdm',
 		'colorama',
 		'asn1crypto',
 		'asn1tools',
 		'pyperclip>=1.8.2',
 		'arc4>=0.3.0', #faster than cryptodome
-		'Pillow>=9.0.0',		
+		'Pillow>=9.0.0',
 	],
 	
 	classifiers=[

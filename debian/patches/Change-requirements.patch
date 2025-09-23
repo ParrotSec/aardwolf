@@ -352,3 +352,4 @@ index cf4b861..6cf7b9e 100644
 +num_enum = "0.5"
 +lazy_static = "1.4"
 +pyo3 = { features = ["extension-module"] }
+

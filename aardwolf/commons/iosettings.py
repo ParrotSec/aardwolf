@@ -1,11 +1,12 @@
 from aardwolf.extensions.RDPECLIP.channel import RDPECLIPChannel
+from aardwolf.extensions.RDPECLIP.clipboard import Clipboard
 from aardwolf.protocol.x224.constants import SUPP_PROTOCOLS, NEG_FLAGS
 from aardwolf.commons.queuedata.constants import VIDEO_FORMAT
 from aardwolf.protocol.T125.extendedinfopacket import PERF
 from aardwolf.extensions.RDPEDYC.channel import RDPEDYCChannel
 
 from aardwolf.extensions.RDPEDYC.vchannels.echo import VchannelECHO
-from aardwolf.extensions.RDPEDYC.vchannels.test import VchannelTEST
+#from aardwolf.extensions.RDPEDYC.vchannels.test import VchannelTEST
 
 class RDPIOSettings:
 	def __init__(self):
@@ -14,7 +15,7 @@ class RDPIOSettings:
 		self.channels = [RDPECLIPChannel, RDPEDYCChannel]
 		self.vchannels = {
 			'ECHO' : VchannelECHO(),
-			'DATATEST1' : VchannelTEST(),
+			#'DATATEST1' : VchannelTEST(),
 		}
 		# Authentication protocols supported
 		self.supported_protocols = None # supported_protocols if None: it will be determined automatically. otherwise  select one or more from these SUPP_PROTOCOLS.RDP | SUPP_PROTOCOLS.SSL |SUPP_PROTOCOLS.HYBRID_EX
@@ -22,7 +23,7 @@ class RDPIOSettings:
 		# Video settings used by both RDP and VNC
 		self.video_width = 1024
 		self.video_height = 768
-		self.video_out_format = VIDEO_FORMAT.QT5 # the recatngle image format which will be sent via the queue
+		self.video_out_format = VIDEO_FORMAT.PIL # the recatngle image format which will be sent via the queue
 		
 		# Video settings used only by RDP
 		# minimum supported BPP
@@ -52,7 +53,13 @@ class RDPIOSettings:
 		# pyperclip is currently the only somewhat working cross-platform clipboard manager
 		# disabling it means that clipboard messages will only be dispatched via the external queue
 		# but the client's clipboard will not be updated
-		self.clipboard_use_pyperclip = True 
+		self.clipboard_use_pyperclip = True
+
+		# store all incloing clipboard data recieved from server. Text only
+		# set it to true to have a file created, or to a string with a file path
+		# 
+		self.clipboard_store_data = None
+		self.clipboard = Clipboard()
 
 		# determines how often the client polls for desktop changes
 		self.vnc_fps = 10

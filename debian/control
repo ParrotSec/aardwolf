@@ -9,9 +9,11 @@ Build-Depends:
  librust-byteorder-dev,
  librust-num-enum-dev,
  librust-lazy-static-dev,
- librust-pyo3-dev,
+# librust-pyo3-dev,
+ ca-certificates,
  cargo,
  dh-sequence-python3,
+ pybuild-plugin-pyproject,
  python3-all,
  python3-setuptools,
  python3-setuptools-rust,
@@ -28,6 +30,16 @@ Depends:
  ${python3:Depends},
  ${misc:Depends},
  ${shlibs:Depends},
+ python3-arc4,
+ python3-asn1crypto,
+ python3-asn1tools,
+ python3-asyauth,
+ python3-asysocks,
+ python3-colorama,
+ python3-pil,
+ python3-pyperclip,
+ python3-tqdm,
+ python3-unicrypto
 Description: Asynchronous RDP/VNC client (Python 3)
  This package contains an Asynchronous RDP/VNC client. The features are:
     * Supports credssp auth via NTLM/Kerberos.
