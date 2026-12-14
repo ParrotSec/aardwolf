@@ -1,0 +1,9 @@
+tar-ignore = target
+tar-ignore = rust/target
+tar-ignore = debian/cargo-home
+tar-ignore = debian/cargo_home
+tar-ignore = debian/home
+tar-ignore = debian/vendor
+tar-ignore = .*.swp
+tar-ignore = *~
+tar-ignore = debian/changelog.dch

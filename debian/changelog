@@ -1,4 +1,14 @@
-aardwolf (0.2.13-0parrot1) UNRELEASED; urgency=medium
+aardwolf (0.2.17-0parrot1) echo-updates; urgency=medium
+
+  * New upstream release.
+  * Build both Rust extensions with Cargo and setuptools-rust.
+  * Update build dependencies and generate Python dependencies from
+    upstream metadata.
+  * Remove obsolete Rust and Python patches.
+
+ -- Lorenzo "Palinuro" Faletra <palinuro@parrotsec.org>  Mon, 14 Dec 2026 08:42:29 +0100
+
+aardwolf (0.2.13-0parrot1) echo; urgency=medium
 
   * New upstream release.
 

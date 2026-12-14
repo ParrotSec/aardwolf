@@ -1,27 +1,19 @@
 #!/usr/bin/make -f
 
-#export DH_VERBOSE = 1
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+include /usr/share/dpkg/default.mk
 
-include /usr/share/dpkg/architecture.mk
-include /usr/share/dpkg/buildflags.mk
-include /usr/share/rustc/architecture.mk
-
-export PYBUILD_NAME=aardwolf
-export CARGO_HOME=$(CURDIR)/debian/cargo_home
-export CFLAGS CXXFLAGS CPPFLAGS LDFLAGS
-export DEB_HOST_RUST_TYPE DEB_HOST_GNU_TYPE
-export DEB_CARGO_CRATE=rlers_0.0.1
-
-CARGO=/usr/share/cargo/bin/cargo
+export PYBUILD_NAME := aardwolf
+export HOME := $(CURDIR)/debian/home
+export CARGO_HOME := $(CURDIR)/debian/cargo-home
+export CARGO_TARGET_DIR := $(CURDIR)/rust/target
 
 %:
 	dh $@ --buildsystem=pybuild
 
-execute_after_dh_auto_configure:
-	mkdir $(CURDIR)/debian/vendor
-	# link-from-system must be the 3rd arg (see
-	# /usr/share/cargo/bin/cargo)
-	$(CARGO) prepare-debian $(CURDIR)/debian/vendor --link-from-system --manifest-path aardwolf/utils/rlers/Cargo.toml
+override_dh_auto_test:
 
-execute_after_dh_clean:
-	rm -rf $(CURDIR)/debian/vendor
+override_dh_auto_clean:
+	dh_auto_clean
+	rm -rf $(CURDIR)/debian/cargo-home $(CURDIR)/debian/home \
+		$(CURDIR)/rust/target

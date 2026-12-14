@@ -1,4 +1,6 @@
-version=4
-opts="filenamemangle=s%(?:.*?)?v?(\d[\d.]*)\.tar\.gz%aardwolf-$1.tar.gz%" \
-   https://github.com/skelsec/aardwolf/tags \
-   (?:.*?/)?v?(\d[\d.]*)\.tar\.gz debian uupdate
+Version: 5
+
+Source: https://github.com/skelsec/aardwolf/tags
+Matching-Pattern: (?:.*/)?archive/refs/tags/v?(\d[\d.]+)\.tar\.gz
+Filenamemangle: s%(?:.*/)?v?(\d[\d.]+)\.tar\.gz%aardwolf-$1.tar.gz%
+Dversionmangle: s/-\d+(?:parrot\d*)?$//
