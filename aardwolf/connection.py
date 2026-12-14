@@ -2,8 +2,10 @@
 import io
 import ssl
 import copy
+import struct
 import typing
 import asyncio
+import functools
 import traceback
 from typing import cast
 from collections import OrderedDict
@@ -26,6 +28,7 @@ from aardwolf.protocol.x224.server.connectionconfirm import RDP_NEG_RSP
 from aardwolf.protocol.pdu.input.keyboard import TS_KEYBOARD_EVENT, KBDFLAGS
 from aardwolf.protocol.pdu.input.unicode import TS_UNICODE_KEYBOARD_EVENT
 from aardwolf.protocol.pdu.input.mouse import PTRFLAGS, TS_POINTER_EVENT
+from aardwolf.protocol.pdu.input.sync import TS_SYNC, TS_SYNC_EVENT
 from aardwolf.protocol.pdu.capabilities import CAPSTYPE
 from aardwolf.protocol.pdu.capabilities.general import TS_GENERAL_CAPABILITYSET, OSMAJORTYPE, OSMINORTYPE, EXTRAFLAG
 from aardwolf.protocol.pdu.capabilities.bitmap import TS_BITMAP_CAPABILITYSET
@@ -38,6 +41,7 @@ from aardwolf.protocol.pdu.capabilities.input import TS_INPUT_CAPABILITYSET, INP
 from aardwolf.protocol.pdu.capabilities.pointer import TS_POINTER_CAPABILITYSET
 from aardwolf.protocol.pdu.capabilities.bitmapcache import TS_BITMAPCACHE_CAPABILITYSET
 from aardwolf.protocol.pdu.capabilities.order import TS_ORDER_CAPABILITYSET, ORDERFLAG
+from aardwolf.protocol.pdu.capabilities.multifragmentupdate import TS_MULTIFRAGMENTUPDATE_CAPABILITYSET
 
 from aardwolf.protocol.T124.GCCPDU import GCCPDU
 from aardwolf.protocol.T124.userdata import TS_UD, TS_SC
@@ -59,12 +63,38 @@ from aardwolf.protocol.T128.fontlistpdu import TS_FONT_LIST_PDU
 from aardwolf.protocol.T128.inputeventpdu import TS_SHAREDATAHEADER, TS_INPUT_EVENT, TS_INPUT_PDU_DATA
 from aardwolf.protocol.T125.securityexchangepdu import TS_SECURITY_PACKET
 from aardwolf.protocol.T128.seterrorinfopdu import TS_SET_ERROR_INFO_PDU
+from aardwolf.protocol.T128.savesessioninfopdu import TS_SAVE_SESSION_INFO_PDU, INFO_TYPE, LOGON_MSG_TYPE
 from aardwolf.protocol.T128.shutdownreqpdu import TS_SHUTDOWN_REQ_PDU
-from aardwolf.protocol.T128.share import PDUTYPE, STREAM_TYPE, PDUTYPE2
+from aardwolf.protocol.T128.share import (
+	PDUTYPE,
+	STREAM_TYPE,
+	PDUTYPE2,
+	normalize_share_data_pdu,
+)
+from aardwolf.protocol.channelpdu import normalize_channel_pdu
+from aardwolf.protocol.T128.licensing import (
+	RDPLicenseManager,
+	extract_license_pdu,
+	LicensingProtocolError,
+)
 
 
 
-from aardwolf.protocol.fastpath import TS_FP_UPDATE_PDU, FASTPATH_UPDATETYPE, FASTPATH_FRAGMENT, FASTPATH_SEC, TS_FP_UPDATE
+from aardwolf.protocol.fastpath import (
+	TS_FP_UPDATE_PDU,
+	FASTPATH_UPDATETYPE,
+	FASTPATH_SEC,
+	FASTPATH_OUTPUT_COMPRESSION,
+	TS_FP_UPDATE,
+)
+from aardwolf.protocol.fastpath.reassembly import (
+	FastPathFragmentReassembler,
+)
+from aardwolf.protocol.compression import (
+	BulkCompressionError,
+	BulkCompressionType,
+	BulkDecompressor,
+)
 from aardwolf.commons.queuedata import RDPDATATYPE, RDP_KEYBOARD_SCANCODE, RDP_KEYBOARD_UNICODE, RDP_MOUSE, RDP_VIDEO
 from aardwolf.channels import MCSChannel
 from aardwolf.commons.iosettings import RDPIOSettings
@@ -76,7 +106,39 @@ from aardwolf.network.tpkt import TPKTPacketizer
 from aardwolf.network.tpkt import CredSSPPacketizer
 from asysocks.unicomm.common.packetizers import Packetizer
 
+@functools.lru_cache(maxsize=None)
+def _get_asn1_codecs():
+	# Parsing the specs is the expensive part, so it happens once per process
+	mcs_spec = asn1tools.parse_string(MCSPDU_ver_2)
+	return (
+		asn1tools.compile_dict(mcs_spec, 'ber'),
+		asn1tools.compile_dict(mcs_spec, 'per'),
+		asn1tools.compile_string(GCCPDU, 'per'),
+	)
+
+# Early User Authorization Result PDU authorizationResult (MS-RDPBCGR 2.2.10.2)
+AUTHZ_SUCCESS = 0x00000000
+AUTHZ_ACCESS_DENIED = 0x00000005
+
+# Server Security Data encryptionMethod (MS-RDPBCGR 2.2.1.4.3) -> RC4 key size
+ENCRYPTION_METHOD_KEYSIZE = {
+	ENCRYPTION_FLAG.BIT_40.value: 40,
+	ENCRYPTION_FLAG.BIT_56.value: 56,
+	ENCRYPTION_FLAG.BIT_128.value: 128,
+}
+
+class AutologonError(Exception):
+	"""The server did not sign in with the credentials sent in the Client Info PDU.
+	notification is the Save Session Info PDU that reported the failure, if any."""
+	def __init__(self, message, notification = None):
+		super().__init__(message)
+		self.notification = notification
+
 class RDPConnection:
+	# Windows keeps a failed autologon on its sign-in screen without notifying the client,
+	# so a missing logon notification within this many seconds is treated as a failure.
+	autologon_timeout = 15
+
 	def __init__(self, target:RDPTarget, credentials:UniCredential, iosettings:RDPIOSettings):
 		"""RDP client connection object. After successful connection the two asynchronous queues named `ext_out_queue` and `ext_in_queue`
 		can be used to communicate with the remote server
@@ -97,6 +159,7 @@ class RDPConnection:
 		# ext_in_queue: expects keyboard/mouse/clipboard data
 		self.ext_out_queue = asyncio.Queue()
 		self.ext_in_queue = asyncio.Queue()
+		self.logon_info_queue = asyncio.Queue()
 
 		self.__connection:UniConnection = None
 		self._x224net = None
@@ -106,6 +169,13 @@ class RDPConnection:
 
 		self.x224_connection_reply = None
 		self.x224_protocol = None
+		self.x224_flag = None
+		self.authz_result = None # Early User Authorization Result PDU, None if the server never sent one
+		self.logon_info_received = asyncio.Event() # set on the Save Session Info PDU (interactive logon completed)
+		self.logon_error = None # errorInfo of a non-zero Set Error Info PDU
+		self.logon_notifications = [] # parsed Save Session Info PDUs, in arrival order
+		self.__logon_evt = asyncio.Event() # set whenever one of the logon fields above changes
+		self.__autologon_sent = False
 
 		self.__server_connect_pdu:TS_SC = None # serverconnectpdu message from server (holds security exchange data)
 		
@@ -113,7 +183,12 @@ class RDPConnection:
 		self.__channel_id_lookup = {}
 		self.__joined_channels =  OrderedDict({})
 		
-		for channel in self.iosettings.channels:
+		channels = list(self.iosettings.channels)
+		if getattr(self.iosettings, 'drives', None):
+			from aardwolf.extensions.RDPEFS.channel import RDPDRChannel
+			if not any(getattr(channel, 'name', None) == 'rdpdr' for channel in channels):
+				channels.append(RDPDRChannel)
+		for channel in channels:
 			self.__joined_channels[channel.name] = channel(self.iosettings)
 		
 		self.__channel_task = {} #name -> channeltask
@@ -127,6 +202,21 @@ class RDPConnection:
 		self.__desktop_buffer = None
 		self.desktop_buffer_has_data = False
 		self.__terminate_called = False
+		self.__pending_mcs_data = None
+		self.__fastpath_reassembler = FastPathFragmentReassembler(
+			self.iosettings.fastpath_max_request_size
+		)
+		bulk_compression_max_type = getattr(
+			self.iosettings,
+			'bulk_compression_max_type',
+			BulkCompressionType.RDP61,
+		)
+		self.bulk_decompressor = None
+		if bulk_compression_max_type is not None:
+			self.bulk_decompressor = BulkDecompressor(
+				bulk_compression_max_type,
+				self.iosettings.fastpath_max_request_size,
+			)
 
 		self.__vk_to_sc = {
 			'VK_BACK'     : 14,
@@ -198,6 +288,9 @@ class RDPConnection:
 			if self.ext_out_queue is not None:
 				# signaling termination via ext_out_queue
 				await self.ext_out_queue.put(None)			
+
+			if self.logon_info_queue is not None:
+				await self.logon_info_queue.put(None)
 			
 			if self.__external_reader_task is not None:
 				self.__external_reader_task.cancel()
@@ -213,6 +306,31 @@ class RDPConnection:
 			self.disconnected_evt.set()
 			if self.__connection is not None:
 				await self.__connection.close()
+
+	async def __cleanup_failed_connect(self):
+		"""Closes a partially established connection without session shutdown."""
+		self.__terminate_called = True
+
+		for channel in self.__joined_channels.values():
+			await channel.disconnect()
+
+		tasks = []
+		for task in [
+			self.__external_reader_task,
+			self.__x224_reader_task,
+			*self.__channel_task.values(),
+		]:
+			if task is not None and task is not asyncio.current_task() and not task.done():
+				task.cancel()
+				tasks.append(task)
+		if tasks:
+			await asyncio.gather(*tasks, return_exceptions=True)
+
+		if self.__connection is not None:
+			try:
+				await self.__connection.close()
+			except Exception:
+				pass
 	
 	async def __aenter__(self):
 		return self
@@ -220,8 +338,11 @@ class RDPConnection:
 	async def __aexit__(self, exc_type, exc, traceback):
 		await asyncio.wait_for(self.terminate(), timeout = 5)
 	
-	async def connect(self):
+	async def connect(self, auth_only=False):
 		"""Initiates the connection to the server, and performs authentication and all necessary setups.
+		When auth_only is True, returns immediately after CredSSP/NLA authentication
+		succeeds without establishing a full RDP session. Servers that do not
+		negotiate CredSSP return an error instead of silently creating a session.
 		Returns:
 			Tuple[bool, Exception]: _description_
 		"""
@@ -241,7 +362,8 @@ class RDPConnection:
 						# user provided some secret but it's not a password
 						# here we request restricted admin mode
 						self.client_x224_flags = NEG_FLAGS.RESTRICTED_ADMIN_MODE_REQUIRED
-						self.client_x224_supported_protocols = SUPP_PROTOCOLS.RDP | SUPP_PROTOCOLS.SSL |SUPP_PROTOCOLS.HYBRID
+						# offer HYBRID_EX too, else the server never sends the Early User Authorization Result PDU
+						self.client_x224_supported_protocols = SUPP_PROTOCOLS.RDP | SUPP_PROTOCOLS.SSL | SUPP_PROTOCOLS.HYBRID_EX | SUPP_PROTOCOLS.HYBRID
 					else:
 						self.client_x224_flags = 0
 						self.client_x224_supported_protocols = SUPP_PROTOCOLS.RDP | SUPP_PROTOCOLS.SSL | SUPP_PROTOCOLS.HYBRID_EX | SUPP_PROTOCOLS.HYBRID
@@ -256,7 +378,14 @@ class RDPConnection:
 			
 			logger.debug('Client protocol flags: %s' % self.client_x224_flags)
 			logger.debug('Client protocol offer: %s' % self.client_x224_supported_protocols)
-			connection_accepted_reply, err = await self._x224net.client_negotiate(self.client_x224_flags, self.client_x224_supported_protocols)
+			cookie_identifier = None
+			if self.credentials is not None:
+				cookie_identifier = self.credentials.username
+			connection_accepted_reply, err = await self._x224net.client_negotiate(
+				self.client_x224_flags,
+				self.client_x224_supported_protocols,
+				cookie_identifier=cookie_identifier,
+			)
 			if err is not None:
 				raise err
 			
@@ -288,6 +417,9 @@ class RDPConnection:
 					if err is not None:
 						raise err
 					
+					if auth_only:
+						return True, None
+
 					#switching back to tpkt
 					self.__connection.change_packetizer(TPKTPacketizer())
 
@@ -296,11 +428,15 @@ class RDPConnection:
 				self.x224_protocol = SUPP_PROTOCOLS.RDP
 				self.x224_flag = None
 
+			if auth_only:
+				raise RuntimeError(
+					'auth_only requires CredSSP/NLA, but the server selected %s'
+					% self.x224_protocol
+				)
+
 			# initializing the parsers here otherwise they'd waste time on connections that did not get to this point
-			# not kidding, this takes ages
-			self.__t125_ber_codec = asn1tools.compile_string(MCSPDU_ver_2, 'ber')
-			self._t125_per_codec = asn1tools.compile_string(MCSPDU_ver_2, 'per')
-			self.__t124_codec = asn1tools.compile_string(GCCPDU, 'per')
+			# not kidding, the first compile takes ages
+			self.__t125_ber_codec, self._t125_per_codec, self.__t124_codec = _get_asn1_codecs()
 
 			# All steps below are required as stated in the following 'documentation'
 			# https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/1d263f84-6153-4a16-b329-8770be364e1b
@@ -350,11 +486,71 @@ class RDPConnection:
 			self.__external_reader_task = asyncio.create_task(self.__external_reader())
 			logger.debug('RDP connection sequence done')
 			self.__desktop_buffer = Image.new(mode="RGBA", size=(self.iosettings.video_width, self.iosettings.video_height))
+			if self.__autologon_sent and self.target.autologon_confirm:
+				await self.__wait_for_autologon()
+				logger.debug('Autologon OK')
 			return True, None
+		except asyncio.CancelledError:
+			cleanup_task = asyncio.create_task(self.__cleanup_failed_connect())
+			try:
+				await asyncio.shield(cleanup_task)
+			except asyncio.CancelledError:
+				# A second cancellation must not propagate into cleanup.
+				pass
+			self.disconnected_evt.set()
+			raise
 		except Exception as e:
+			await self.__cleanup_failed_connect()
 			self.disconnected_evt.set()
 			return None, e
 	
+	async def __wait_for_autologon(self):
+		"""Waits until the server reports the outcome of the autologon, raises AutologonError on failure."""
+		loop = asyncio.get_running_loop()
+		deadline = loop.time() + self.autologon_timeout
+		checked = 0
+		while True:
+			for notification in self.logon_notifications[checked:]:
+				checked += 1
+				if notification.info_type != INFO_TYPE.LOGON_EXTENDED_INFO:
+					return # Logon Info: the user is signed in
+				errors = notification.logon_errors
+				if errors is None:
+					return # extended info without errors (auto-reconnect cookie) is only sent to signed in sessions
+				if errors.notification_type == LOGON_MSG_TYPE.SESSION_CONTINUE:
+					continue
+				if notification.is_session_contention:
+					return # credentials accepted, the server asks which session to use
+				raise AutologonError(
+					'Autologon failed: server sent logon error %s (data: 0x%x)' % (
+						getattr(errors.notification_type, 'name', hex(errors.notification_type_raw)),
+						errors.notification_data,
+					),
+					notification,
+				)
+			if checked == 0 and self.logon_info_received.is_set():
+				return # Save Session Info that could not be parsed
+			if self.logon_error is not None:
+				raise AutologonError('Autologon failed: server sent error info %s' % getattr(self.logon_error, 'name', self.logon_error))
+			if self.disconnected_evt.is_set():
+				raise AutologonError('Autologon failed: connection closed before the server confirmed the logon')
+			remaining = deadline - loop.time()
+			if remaining <= 0:
+				raise AutologonError(
+					'Autologon failed: no logon confirmation within %s seconds (wrong password, '
+					'or the server stopped at its sign-in screen for another reason)' % self.autologon_timeout
+				)
+			self.__logon_evt.clear()
+			waiters = [
+				asyncio.create_task(self.__logon_evt.wait()),
+				asyncio.create_task(self.disconnected_evt.wait()),
+			]
+			try:
+				await asyncio.wait(waiters, timeout = remaining, return_when = asyncio.FIRST_COMPLETED)
+			finally:
+				for waiter in waiters:
+					waiter.cancel()
+
 	def get_extra_info(self):
 		# for NTLM fingerprinting
 		ntlm_data = self.authapi.get_extra_info()
@@ -387,6 +583,8 @@ class RDPConnection:
 			
 			for _ in range(10):
 				token = await self.__connection.read_one()
+				if token is None:
+					raise Exception('Connection closed during CredSSP authentication!')
 				data, to_continue, err = await self.authapi.authenticate(token, flags = None, certificate = certificate, spn=self.target.to_target_string())
 				if err is not None:
 					raise err
@@ -401,10 +599,14 @@ class RDPConnection:
 					if SUPP_PROTOCOLS.HYBRID_EX in self.x224_protocol:
 						self.__connection.change_packetizer(Packetizer())
 						authresult_raw = await self.__connection.read_one()
-						authresult = int.from_bytes(authresult_raw, byteorder='little', signed=False)
-						#print('Early User Authorization Result PDU %s' % authresult)
-						if authresult == 5:
-							raise Exception('Authentication failed! (early user auth)')
+						if authresult_raw is None:
+							raise Exception('Connection closed during CredSSP early user authorization!')
+						logger.debug('Early User Authorization Result PDU raw: %s' % authresult_raw.hex())
+						self.authz_result = int.from_bytes(authresult_raw[:4], byteorder='little', signed=False) # 4-byte result, rest belongs to the next PDU
+						if self.authz_result == AUTHZ_ACCESS_DENIED:
+							raise Exception('Authentication failed! (early user auth) The credentials are valid but the user is not allowed to access the server')
+						if self.authz_result != AUTHZ_SUCCESS:
+							logger.debug('Early User Authorization Result PDU: unexpected authorizationResult %s' % hex(self.authz_result))
 					return True, None
 				
 				await self.__connection.write(data)
@@ -484,7 +686,7 @@ class RDPConnection:
 			ud_core.serverSelectedProtocol = self.x224_protocol
 			
 			ud_sec = TS_UD_CS_SEC()
-			ud_sec.encryptionMethods = ENCRYPTION_FLAG.FRENCH if self.x224_protocol is not SUPP_PROTOCOLS.RDP else ENCRYPTION_FLAG.BIT_128
+			ud_sec.encryptionMethods = ENCRYPTION_FLAG.FRENCH if self.x224_protocol is not SUPP_PROTOCOLS.RDP else ENCRYPTION_FLAG.BIT_40 | ENCRYPTION_FLAG.BIT_56 | ENCRYPTION_FLAG.BIT_128
 			ud_sec.extEncryptionMethods = ENCRYPTION_FLAG.FRENCH
 
 			ud_clust = TS_UD_CS_CLUSTER()
@@ -616,10 +818,8 @@ class RDPConnection:
 
 	async def __erect_domain(self):
 		try:
-			# the parser could not decode nor encode this data correctly.
-			# therefore we are sending these as bytes. it's static 
-			# (even according to docu)
-			await self._x224net.write(bytes.fromhex('0400010001'))
+			request = self._t125_per_codec.encode('DomainMCSPDU', ('erectDomainRequest', {'subHeight': 0, 'subInterval': 0}))
+			await self._x224net.write(bytes(request))
 			return True, None
 		except Exception as e:
 			return None, e
@@ -644,6 +844,18 @@ class RDPConnection:
 	
 	async def __join_channels(self):
 		try:
+			# MS-RDPBCGR 3.2.5.3.7: the user channel must be joined first.
+			# UserId is PER-encoded as an offset from 1001, so self._initiator holds that offset.
+			user_channel_id = self._initiator + 1001
+			joindata = self._t125_per_codec.encode('DomainMCSPDU', ('channelJoinRequest', {'initiator': self._initiator, 'channelId': user_channel_id}))
+			await self._x224net.write(bytes(joindata))
+			response = await self._x224net.read()
+			if response is None:
+				raise Exception('Connection closed!')
+			x = self._t125_per_codec.decode('DomainMCSPDU', response.data)
+			if x[0] != 'channelJoinConfirm':
+				raise Exception('Could not join the user channel %s. Reason: %s' % (user_channel_id, x))
+
 			for name in self.__joined_channels:
 				joindata = self._t125_per_codec.encode('DomainMCSPDU', ('channelJoinRequest', {'initiator': self._initiator, 'channelId': self.__joined_channels[name].channel_id}))
 				await self._x224net.write(bytes(joindata))
@@ -665,7 +877,11 @@ class RDPConnection:
 	
 	async def __security_exchange(self):
 		try:
-			self.cryptolayer = RDPCryptoLayer(self.__server_connect_pdu[TS_UD_TYPE.SC_SECURITY].serverRandom)
+			sc_sec = self.__server_connect_pdu[TS_UD_TYPE.SC_SECURITY]
+			keysize = ENCRYPTION_METHOD_KEYSIZE.get(sc_sec.encryptionMethod)
+			if keysize is None:
+				raise Exception('Server selected unsupported Standard RDP Security encryption method 0x%x' % sc_sec.encryptionMethod)
+			self.cryptolayer = RDPCryptoLayer(sc_sec.serverRandom, keysize=keysize)
 			enc_secret = self.__server_connect_pdu[TS_UD_TYPE.SC_SECURITY].serverCertificate.encrypt(self.cryptolayer.ClientRandom)
 			secexchange = TS_SECURITY_PACKET()
 			secexchange.encryptedClientRandom = enc_secret
@@ -711,7 +927,12 @@ class RDPConnection:
 
 			info = TS_INFO_PACKET()
 			info.CodePage = 0
-			info.flags = INFO_FLAG.ENABLEWINDOWSKEY|INFO_FLAG.MAXIMIZESHELL|INFO_FLAG.UNICODE|INFO_FLAG.DISABLECTRLALTDEL|INFO_FLAG.MOUSE
+			info.flags = INFO_FLAG.ENABLEWINDOWSKEY|INFO_FLAG.MAXIMIZESHELL|INFO_FLAG.UNICODE|INFO_FLAG.DISABLECTRLALTDEL|INFO_FLAG.MOUSE|INFO_FLAG.LOGONNOTIFY|INFO_FLAG.LOGONERRORS
+			if self.bulk_decompressor is not None:
+				info.flags |= INFO_FLAG.COMPRESSION
+				info.flags |= INFO_FLAG(
+					int(self.bulk_decompressor.max_compression_type) << 9
+				)
 			info.Domain = ''
 			info.UserName = ''
 			info.Password = ''
@@ -722,6 +943,9 @@ class RDPConnection:
 					info.UserName = self.credentials.username
 				if self.credentials.secret is not None:
 					info.Password = self.credentials.secret
+			if info.Password and self.target.autologon:
+				info.flags |= INFO_FLAG.AUTOLOGON
+				self.__autologon_sent = True
 			info.AlternateShell = '' 
 			info.WorkingDir = ''
 			info.extrainfo = extinfo
@@ -739,40 +963,121 @@ class RDPConnection:
 
 	async def __handle_license(self):
 		try:
-			# TODO: implement properly
-			# https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/7d941d0d-d482-41c5-b728-538faa3efb31
-			data, err = await self.__joined_channels['MCS'].out_queue.get()
-			if err is not None:
-				raise err
-			
-			res = self._t125_per_codec.decode('DomainMCSPDU', data)
-			if res[0] == 'tokenInhibitConfirm':
-				if res[1]['result'] != 'rt-successful':
-					raise Exception('License error! tokenInhibitConfirm:result not successful')
-			else:
-				raise Exception('tokenInhibitConfirm did not show up in reply!')
+			username = ''
+			if self.credentials is not None and self.credentials.username is not None:
+				username = self.credentials.username
 
-			return True, None
+			server_certificate = None
+			server_security = self.__server_connect_pdu[TS_UD_TYPE.SC_SECURITY]
+			if server_security is not None:
+				server_certificate = server_security.serverCertificate
+
+			license_manager = RDPLicenseManager(
+				username=username,
+				server_certificate=server_certificate,
+			)
+			license_timeout = self.target.timeout if self.target.timeout else 10
+			license_deadline = asyncio.get_running_loop().time() + license_timeout
+
+			# A normal exchange is one packet (STATUS_VALID_CLIENT), while a
+			# no-cache CAL acquisition is request, challenge, then license.
+			# Keep a hard bound so malformed reset/resend sequences cannot loop.
+			for _ in range(8):
+				remaining_timeout = license_deadline - asyncio.get_running_loop().time()
+				if remaining_timeout <= 0:
+					raise LicensingProtocolError(
+						'Server did not complete the RDP licensing phase within timeout'
+					)
+				try:
+					data, err = await asyncio.wait_for(
+						self.__joined_channels['MCS'].out_queue.get(),
+						timeout=remaining_timeout,
+					)
+				except asyncio.TimeoutError as e:
+					raise LicensingProtocolError(
+						'Server did not complete the RDP licensing phase within timeout'
+					) from e
+				if err is not None:
+					raise err
+
+				license_data = extract_license_pdu(data)
+				if license_data is None:
+					# Some servers omit licensing and proceed directly to the
+					# Demand Active PDU. Preserve it for capability exchange.
+					self.__pending_mcs_data = (data, None)
+					return True, None
+
+				_, license_pdu = license_data
+				complete, response = license_manager.process(license_pdu)
+				if response is not None:
+					await self.__send_license_data(response)
+				if complete:
+					return True, None
+
+			raise LicensingProtocolError('RDP licensing exchange exceeded the message limit')
 		except Exception as e:
 			logger.error(f"Error: {e}, {traceback.format_exc()}")
 			return None, e
+
+	async def __send_license_data(self, data: bytes):
+		sec_hdr = TS_SECURITY_HEADER()
+		sec_hdr.flags = SEC_HDR_FLAG.LICENSE_PKT
+		sec_hdr.flagsHi = 0
+		userdata = sec_hdr.to_bytes() + data
+		data_wrapper = {
+			'initiator': self._initiator,
+			'channelId': self.__joined_channels['MCS'].channel_id,
+			'dataPriority': 'high',
+			'segmentation': (b'\xc0', 2),
+			'userData': userdata,
+		}
+		userdata_wrapped = self._t125_per_codec.encode(
+			'DomainMCSPDU',
+			('sendDataRequest', data_wrapper),
+		)
+		await self._x224net.write(userdata_wrapped)
 	
 	async def __handle_mandatory_capability_exchange(self):
 		try:
-			# waiting for server to demand active pdu and inside send its capabilities
-			data, err = await self.__joined_channels['MCS'].out_queue.get()
+			# Waiting for server to send DEMANDACTIVEPDU containing its capabilities.
+			# Some misconfigured servers (e.g. Server 2019 with expired RDS licensing
+			# grace period or a rejecting Connection Broker) never send the expected
+			# PDU and instead send SET_ERROR_INFO_PDU after a long delay (30-60s),
+			# or send nothing at all. Without a sub-timeout here the outer
+			# asyncio.wait_for on connect() fires first with a generic TimeoutError,
+			# masking the real server behaviour. Use half the target timeout so we
+			# still surface a useful error before the outer wait_for kicks in.
+			if self.__pending_mcs_data is not None:
+				data, err = self.__pending_mcs_data
+				self.__pending_mcs_data = None
+			else:
+				try:
+					cap_timeout = max(1, (self.target.timeout if self.target.timeout else 10) // 2)
+					data, err = await asyncio.wait_for(self.__joined_channels['MCS'].out_queue.get(), timeout=cap_timeout)
+				except asyncio.TimeoutError:
+					raise Exception('Server did not send DEMANDACTIVEPDU within timeout. The server may have RDS licensing or Connection Broker issues.')
 			if err is not None:
 				raise err
 
 			data_start_offset = 0
 			if self.__server_connect_pdu[TS_UD_TYPE.SC_SECURITY].encryptionLevel == 1:
-				# encryptionLevel == 1 means that server data is not encrypted. This results in this part of the negotiation 
+				# encryptionLevel == 1 means that server data is not encrypted. This results in this part of the negotiation
 				# that the server sends data to the client with an empty security header (which is not documented....)
 				data_start_offset = 4
 
 			data = data[data_start_offset:]
 			shc = TS_SHARECONTROLHEADER.from_bytes(data)
 			if shc.pduType != PDUTYPE.DEMANDACTIVEPDU:
+				# The server may send a DATAPDU with SET_ERROR_INFO_PDU instead of a
+				# DEMANDACTIVEPDU when it decides to reject the session (e.g. RDS
+				# Connection Broker cancellation, ERRINFO_CB_CONNECTION_CANCELLED).
+				# Surface the server's error code rather than a generic "unexpected
+				# reply" message so the caller knows what actually went wrong.
+				if shc.pduType == PDUTYPE.DATAPDU:
+					shd = TS_SHAREDATAHEADER.from_bytes(data)
+					if shd.pduType2 == PDUTYPE2.SET_ERROR_INFO_PDU:
+						res = TS_SET_ERROR_INFO_PDU.from_bytes(data)
+						raise Exception('Server replied with error during capability exchange! Code: %s ErrName: %s' % (hex(res.errorInfoRaw), res.errorInfo.name))
 				raise Exception('Unexpected reply! Expected DEMANDACTIVEPDU got "%s" instead!' % shc.pduType.name)
 			
 			res = TS_DEMAND_ACTIVE_PDU.from_bytes(data)
@@ -836,6 +1141,10 @@ class RDPConnection:
 			cap = TS_SOUND_CAPABILITYSET()
 			caps.append(cap)
 
+			cap = TS_MULTIFRAGMENTUPDATE_CAPABILITYSET()
+			cap.MaxRequestSize = self.iosettings.fastpath_max_request_size
+			caps.append(cap)
+
 			share_hdr = TS_SHARECONTROLHEADER()
 			share_hdr.pduType = PDUTYPE.CONFIRMACTIVEPDU
 			share_hdr.pduVersion = 1
@@ -854,28 +1163,9 @@ class RDPConnection:
 				sec_hdr.flagsHi = 0
 
 			await self.handle_out_data(msg, sec_hdr, None, share_hdr, self.__joined_channels['MCS'].channel_id, False)
-			data, err = await self.__joined_channels['MCS'].out_queue.get()
-			if err is not None:
-				raise err
-			
-			data = data[data_start_offset:]
-			shc = TS_SHARECONTROLHEADER.from_bytes(data)
-			if shc.pduType == PDUTYPE.DATAPDU:
-				shd = TS_SHAREDATAHEADER.from_bytes(data)
-				if shd.pduType2 == PDUTYPE2.SET_ERROR_INFO_PDU:
-					# we got an error!
-					res = TS_SET_ERROR_INFO_PDU.from_bytes(data)
-					raise Exception('Server replied with error! Code: %s ErrName: %s' % (hex(res.errorInfoRaw), res.errorInfo.name))
 
-				elif shd.pduType2 == PDUTYPE2.SYNCHRONIZE:
-					# this is the expected data here
-					res = TS_SYNCHRONIZE_PDU.from_bytes(data)
-			
-				else:
-					raise Exception('Unexpected reply! %s' % shd.pduType2.name)
-			else:
-				raise Exception('Unexpected reply! %s' % shc.pduType.name)
-
+			# MS-RDPBCGR 3.2.5.3.13.2 - 3.2.5.3.18: the client finalization PDUs follow the
+			# Confirm Active PDU directly; some servers wait for them before sending their Synchronize.
 			data_hdr = TS_SHAREDATAHEADER()
 			data_hdr.shareID = 0x103EA
 			data_hdr.streamID = STREAM_TYPE.MED
@@ -942,6 +1232,28 @@ class RDPConnection:
 				sec_hdr.flagsHi = 0
 
 			await self.handle_out_data(cli_font, sec_hdr, data_hdr, None, self.__joined_channels['MCS'].channel_id, False)
+
+			data, err = await self.__joined_channels['MCS'].out_queue.get()
+			if err is not None:
+				raise err
+			
+			data = data[data_start_offset:]
+			shc = TS_SHARECONTROLHEADER.from_bytes(data)
+			if shc.pduType == PDUTYPE.DATAPDU:
+				shd = TS_SHAREDATAHEADER.from_bytes(data)
+				if shd.pduType2 == PDUTYPE2.SET_ERROR_INFO_PDU:
+					# we got an error!
+					res = TS_SET_ERROR_INFO_PDU.from_bytes(data)
+					raise Exception('Server replied with error! Code: %s ErrName: %s' % (hex(res.errorInfoRaw), res.errorInfo.name))
+
+				elif shd.pduType2 == PDUTYPE2.SYNCHRONIZE:
+					# this is the expected data here
+					res = TS_SYNCHRONIZE_PDU.from_bytes(data)
+			
+				else:
+					raise Exception('Unexpected reply! %s' % shd.pduType2.name)
+			else:
+				raise Exception('Unexpected reply! %s' % shc.pduType.name)
 			
 			return True, None
 		except Exception as e:
@@ -1005,6 +1317,27 @@ class RDPConnection:
 		except Exception as e:
 			return None, e
 
+	def check_logon_status(self, data):
+		# Save Session Info PDU = interactive logon completed; absent when access was authorized but refused (restricted admin)
+		for offset in (0, 4):   # empty security header adds 4 bytes when encryptionLevel is 1
+			try:
+				shc = TS_SHARECONTROLHEADER.from_bytes(data[offset:])
+				if shc.pduType != PDUTYPE.DATAPDU:
+					return
+				shd = TS_SHAREDATAHEADER.from_bytes(data[offset:])
+			except (ValueError, struct.error):
+				continue   # not a share data PDU at this offset
+			if shd.pduType2 == PDUTYPE2.SAVE_SESSION_INFO:
+				self.logon_info_received.set()
+				self.__logon_evt.set()
+			elif shd.pduType2 == PDUTYPE2.SET_ERROR_INFO_PDU:
+				err = TS_SET_ERROR_INFO_PDU.from_bytes(data[offset:])
+				if err.errorInfoRaw != 0:
+					self.logon_error = err.errorInfo
+					self.__logon_evt.set()
+					logger.debug('Set Error Info PDU: %s (%s)' % (hex(err.errorInfoRaw), err.errorInfo.name))
+			return
+
 	async def __x224_reader(self):
 		# recieves X224 packets and fastpath packets, performs decryption if necessary then dispatches each packet to 
 		# the appropriate channel
@@ -1014,13 +1347,16 @@ class RDPConnection:
 		try:
 			self.__connection.packetizer.packetizer_control("X224")
 			
-			async for is_fastpath, response in self.__connection.read():
+			async for packet in self.__connection.read():
 				#is_fastpath, response, err = await self._x224net.in_queue.get()
 				#if err is not None:
 				#	raise err
 
+				if packet is None:
+					raise ConnectionError('Server terminated the connection!')
+				is_fastpath, response = packet
 				if response is None:
-					raise Exception('Server terminated the connection!')
+					raise ConnectionError('Server terminated the connection!')
 				
 				if is_fastpath is False:
 					x = self._t125_per_codec.decode('DomainMCSPDU', response.data)
@@ -1029,6 +1365,7 @@ class RDPConnection:
 						continue
 					
 					data = x[1]['userData']
+					share_pdu_offset = 0
 					if data is not None:
 						if self.cryptolayer is not None:
 							sec_hdr = TS_SECURITY_HEADER1.from_bytes(data)
@@ -1045,12 +1382,41 @@ class RDPConnection:
 									print('Decrypted data: %s' % data)
 									print('Original MAC  : %s' % sec_hdr.dataSignature)
 									print('Calculated MAC: %s' % mac)
-					await self.__channel_id_lookup[x[1]['channelId']].process_channel_data(data)
+							else:
+								share_pdu_offset = 4
+					channel_id = x[1]['channelId']
+					channel = self.__channel_id_lookup[channel_id]
+					if data is not None and channel_id == self.__joined_channels['MCS'].channel_id:
+						share_data = data[share_pdu_offset:]
+						if (
+							len(share_data) >= 6
+							and int.from_bytes(share_data[:2], 'little') == len(share_data)
+							and (int.from_bytes(share_data[2:4], 'little') & 0x0F)
+							in [member.value for member in PDUTYPE]
+						):
+							share_data = normalize_share_data_pdu(
+								share_data,
+								self.bulk_decompressor,
+							)
+							data = data[:share_pdu_offset] + share_data
+					elif data is not None:
+						data = normalize_channel_pdu(
+							data,
+							self.bulk_decompressor,
+						)
+					if await self.__process_save_session_info(
+						channel_id, data, share_pdu_offset
+					) is False:
+						if data is not None:
+							self.check_logon_status(data)
+						await channel.process_channel_data(data)
 				else:
 					#print('fastpath data in -> %s' % len(response))
 					fpdu = TS_FP_UPDATE_PDU.from_bytes(response)
 					if FASTPATH_SEC.ENCRYPTED in fpdu.flags:
-						data = self.cryptolayer.client_dec(fpdu.fpOutputUpdates)
+						if self.cryptolayer is None:
+							raise Exception('Encrypted fast-path data received without a crypto layer')
+						data = self.cryptolayer.client_dec(fpdu.fpOutputData)
 						if FASTPATH_SEC.SECURE_CHECKSUM in fpdu.flags:
 							mac = self.cryptolayer.calc_salted_mac(data, is_server=True)
 						else:
@@ -1058,12 +1424,13 @@ class RDPConnection:
 						if mac != fpdu.dataSignature:
 							print('ERROR! Signature mismatch! Printing debug data')
 							print('FASTPATH_SEC  : %s' % fpdu)
-							print('Encrypted data: %s' % fpdu.fpOutputUpdates[:100])
+							print('Encrypted data: %s' % fpdu.fpOutputData[:100])
 							print('Decrypted data: %s' % data[:100])
 							print('Original MAC  : %s' % fpdu.dataSignature)
 							print('Calculated MAC: %s' % mac)
 							raise Exception('Signature mismatch')
-						fpdu.fpOutputUpdates = TS_FP_UPDATE.from_bytes(data)
+						fpdu.fpOutputData = data
+						fpdu.fpOutputUpdates = TS_FP_UPDATE.list_from_bytes(data)
 					await self.__process_fastpath(fpdu)
 		
 		except asyncio.CancelledError:
@@ -1074,6 +1441,21 @@ class RDPConnection:
 		finally:
 			await self.terminate()
 
+	async def __process_save_session_info(self, channel_id, data, share_pdu_offset=0):
+		if data is None or channel_id != self.__joined_channels['MCS'].channel_id:
+			return False
+
+		try:
+			pdu = TS_SAVE_SESSION_INFO_PDU.from_bytes(data[share_pdu_offset:])
+		except (ValueError, KeyError):
+			return False
+
+		self.logon_notifications.append(pdu)
+		self.logon_info_received.set()
+		self.__logon_evt.set()
+		await self.logon_info_queue.put(pdu)
+		return True
+
 	async def __process_fastpath(self, fpdu):
 		# Fastpath was introduced to the RDP specs to speed up data transmission
 		# by reducing 4 useless layers from the traffic.
@@ -1083,25 +1465,40 @@ class RDPConnection:
 		# high bandwith traffic. If you disable fastpath (during connection sequence) you won't
 		# get images at all
 		
-		try:
-			if fpdu.fpOutputUpdates.fragmentation != FASTPATH_FRAGMENT.SINGLE:
-				print('WARNING! FRAGMENTATION IS NOT IMPLEMENTED! %s' % fpdu.fpOutputUpdates.fragmentation)
-			if fpdu.fpOutputUpdates.updateCode == FASTPATH_UPDATETYPE.BITMAP:
-				for bitmapdata in fpdu.fpOutputUpdates.update.rectangles:
-					self.desktop_buffer_has_data = True
-					res, image = RDP_VIDEO.from_bitmapdata(bitmapdata, self.iosettings.video_out_format)
-					self.__desktop_buffer.paste(image, [res.x, res.y, res.x+res.width, res.y+res.height])
-					await self.ext_out_queue.put(res)
-			#else:
-			#	#print(fpdu.fpOutputUpdates.updateCode)
-			#	#if fpdu.fpOutputUpdates.updateCode == FASTPATH_UPDATETYPE.CACHED:
-			#	#	print(fpdu.fpOutputUpdates)
-			#	#if fpdu.fpOutputUpdates.updateCode not in [FASTPATH_UPDATETYPE.CACHED, FASTPATH_UPDATETYPE.POINTER]:
-			#	#	print('notbitmap %s' % fpdu.fpOutputUpdates.updateCode.name)
-		except Exception as e:
-			# the decoder is not perfect yet, so it's better to keep this here...
-			logger.error(f"Error: {e}, {traceback.format_exc()}")
-			return
+		for raw_update in fpdu.fpOutputUpdates:
+			if raw_update.compression == FASTPATH_OUTPUT_COMPRESSION.USED:
+				if self.bulk_decompressor is None:
+					raise BulkCompressionError(
+						'Server sent compressed fast-path data without negotiation'
+					)
+				raw_update.updateData = self.bulk_decompressor.decompress(
+					raw_update.updateData,
+					raw_update.compressionFlags,
+				)
+				raw_update.size = len(raw_update.updateData)
+				raw_update.compression = FASTPATH_OUTPUT_COMPRESSION.NONE
+				raw_update.compressionFlags = 0
+			update = self.__fastpath_reassembler.feed(raw_update)
+			if update is None:
+				continue
+			try:
+				update.parse_update_data()
+				if update.updateCode == FASTPATH_UPDATETYPE.BITMAP:
+					for bitmapdata in update.update.rectangles:
+						self.desktop_buffer_has_data = True
+						res, image = RDP_VIDEO.from_bitmapdata(bitmapdata, self.iosettings.video_out_format)
+						self.__desktop_buffer.paste(image, [res.x, res.y, res.x+res.width, res.y+res.height])
+						await self.ext_out_queue.put(res)
+				#else:
+				#	#print(update.updateCode)
+				#	#if update.updateCode == FASTPATH_UPDATETYPE.CACHED:
+				#	#	print(update)
+				#	#if update.updateCode not in [FASTPATH_UPDATETYPE.CACHED, FASTPATH_UPDATETYPE.POINTER]:
+				#	#	print('notbitmap %s' % update.updateCode.name)
+			except Exception as e:
+				# the decoder is not perfect yet, so it's better to keep this here...
+				logger.error(f"Error: {e}, {traceback.format_exc()}")
+				continue
 	
 
 
@@ -1116,9 +1513,49 @@ class RDPConnection:
 		except Exception as e:
 			logger.error(f"Error: {e}, {traceback.format_exc()}")
 			return None, e
+
+	async def send_focus_in(self, toggle_flags=TS_SYNC(0)):
+		"""Tab release, Synchronize toggle keys, Tab release. Matches mstsc/FreeRDP focus-in behavior."""
+		_, err = await self.send_key_scancode(0x0F, False, False)
+		if err is not None:
+			return None, err
+
+		data_hdr = TS_SHAREDATAHEADER()
+		data_hdr.shareID = 0x103EA
+		data_hdr.streamID = STREAM_TYPE.MED
+		data_hdr.pduType2 = PDUTYPE2.INPUT
+
+		sync = TS_SYNC_EVENT()
+		sync.pad2Octets = b'\x00\x00'
+		sync.toggleFlags = toggle_flags
+		cli_input = TS_INPUT_PDU_DATA()
+		cli_input.slowPathInputEvents.append(TS_INPUT_EVENT.from_input(sync))
+
+		sec_hdr = None
+		if self.cryptolayer is not None:
+			sec_hdr = TS_SECURITY_HEADER()
+			sec_hdr.flags = SEC_HDR_FLAG.ENCRYPT
+			sec_hdr.flagsHi = 0
+
+		_, err = await self.handle_out_data(
+			cli_input,
+			sec_hdr,
+			data_hdr,
+			None,
+			self.__joined_channels['MCS'].channel_id,
+			False,
+		)
+		if err is not None:
+			return None, err
+		return await self.send_key_scancode(0x0F, False, False)
 	
 	async def send_key_scancode(self, scancode, is_pressed, is_extended, modifiers = VK_MODIFIERS(0)):
 		try:
+			# Extended scancodes (e.g. 0xE05B for Win) encode the flag in the high byte
+			if scancode > 0xFF:
+				scancode &= 0xFF
+				is_extended = True
+
 			data_hdr = TS_SHAREDATAHEADER()
 			data_hdr.shareID = 0x103EA
 			data_hdr.streamID = STREAM_TYPE.MED
@@ -1129,7 +1566,7 @@ class RDPConnection:
 			kbi.keyboardFlags = 0
 			if is_pressed is False:
 				kbi.keyboardFlags |= KBDFLAGS.RELEASE
-			if is_extended is True or kbi.keyCode > 57000:
+			if is_extended is True:
 				kbi.keyboardFlags |= KBDFLAGS.EXTENDED
 			clii_kb = TS_INPUT_EVENT.from_input(kbi)
 			cli_input = TS_INPUT_PDU_DATA()
@@ -1141,7 +1578,10 @@ class RDPConnection:
 				sec_hdr.flags = SEC_HDR_FLAG.ENCRYPT
 				sec_hdr.flagsHi = 0
 
-			await self.handle_out_data(cli_input, sec_hdr, data_hdr, None, self.__joined_channels['MCS'].channel_id, False)
+			_, err = await self.handle_out_data(cli_input, sec_hdr, data_hdr, None, self.__joined_channels['MCS'].channel_id, False)
+			if err is not None:
+				return None, err
+			return True, None
 				
 
 		except Exception as e:
@@ -1170,7 +1610,9 @@ class RDPConnection:
 				sec_hdr.flags = SEC_HDR_FLAG.ENCRYPT
 				sec_hdr.flagsHi = 0
 
-			await self.handle_out_data(cli_input, sec_hdr, data_hdr, None, self.__joined_channels['MCS'].channel_id, False)
+			_, err = await self.handle_out_data(cli_input, sec_hdr, data_hdr, None, self.__joined_channels['MCS'].channel_id, False)
+			if err is not None:
+				return None, err
 			return True, None
 
 		except Exception as e:
@@ -1223,7 +1665,10 @@ class RDPConnection:
 				sec_hdr.flagsHi = 0
 
 					
-			await self.handle_out_data(cli_input, sec_hdr, data_hdr, None, self.__joined_channels['MCS'].channel_id, False)
+			_, err = await self.handle_out_data(cli_input, sec_hdr, data_hdr, None, self.__joined_channels['MCS'].channel_id, False)
+			if err is not None:
+				return None, err
+			return True, None
 		except Exception as e:
 			logger.error(f"Error: {e}, {traceback.format_exc()}")
 			return None, e
@@ -1258,6 +1703,23 @@ class RDPConnection:
 	async def set_current_clipboard_files(self, filepaths):
 		if self.iosettings.clipboard is not None:
 			await self.iosettings.clipboard.set_current_clipboard_files(filepaths)
+
+	def get_remote_file_list(self):
+		if self.iosettings.clipboard is not None:
+			return self.iosettings.clipboard.get_remote_file_list()
+		return None
+
+	def set_file_sink(self, file_sink):
+		if self.iosettings.clipboard is not None:
+			self.iosettings.clipboard.set_file_sink(file_sink)
+
+	def set_download_directory(self, path):
+		if self.iosettings.clipboard is not None:
+			self.iosettings.clipboard.set_download_directory(path)
+
+	async def download_file(self, index:int, dest:str = None, progress_callback = None, cancel_event = None, max_size:int = None):
+		if self.iosettings.clipboard is not None:
+			return await self.iosettings.clipboard.download_file(index, dest, progress_callback=progress_callback, cancel_event=cancel_event, max_size=max_size)
 
 	async def add_vchannel(self, channelname, handler):
 		if 'drdynvc' not in self.__joined_channels:
@@ -1328,8 +1790,9 @@ class RDPConnection:
 					datacontrol_hdr.shareControlHeader = TS_SHARECONTROLHEADER()
 					datacontrol_hdr.shareControlHeader.pduType = PDUTYPE.DATAPDU
 					datacontrol_hdr.shareControlHeader.pduSource = channel_id
-					datacontrol_hdr.shareControlHeader.totalLength = len(data) + 24
-					datacontrol_hdr.uncompressedLength = len(data) + 24 # since there is no compression implemented yet
+					# share control header (6) + share data header (12)
+					datacontrol_hdr.shareControlHeader.totalLength = len(data) + 18
+					datacontrol_hdr.uncompressedLength = len(data) + 18 # since there is no compression implemented yet
 					datacontrol_hdr.compressedType = 0
 					datacontrol_hdr.compressedLength = 0
 					hdrs += datacontrol_hdr.to_bytes()
@@ -1366,6 +1829,7 @@ class RDPConnection:
 				
 			else:
 				raise NotImplementedError("Fastpath output is not yet implemented")
+			return True, None
 
 		except Exception as e:
 			logger.error(f"Error: {e}, {traceback.format_exc()}")
