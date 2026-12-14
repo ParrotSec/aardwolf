@@ -8,6 +8,12 @@ export HOME := $(CURDIR)/debian/home
 export CARGO_HOME := $(CURDIR)/debian/cargo-home
 export CARGO_TARGET_DIR := $(CURDIR)/rust/target
 
+# Build workers provide direct network access, but may inherit a disabled
+# proxy endpoint. Do not let Cargo send crates.io requests through it.
+unexport http_proxy https_proxy all_proxy
+unexport HTTP_PROXY HTTPS_PROXY ALL_PROXY
+unexport CARGO_HTTP_PROXY
+
 %:
 	dh $@ --buildsystem=pybuild
 
